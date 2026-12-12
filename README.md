@@ -59,6 +59,21 @@ print(result.rung.name)     # medium
 print(result.failures)      # ["small (small-model-v1): not JSON: Expecting value at char 0"]
 ```
 
+`run()` only returns when some rung passed. When every rung fails (or a
+budget or guard stops the climb) it raises `LadderFailed`, and the attempts
+are on the exception:
+
+```python
+from model_ladder import LadderFailed
+
+try:
+    result = run("Is this spam? 'Free money'", rungs, contract, job="spam-check")
+except LadderFailed as exc:
+    print(exc.result.stopped_by)        # "exhausted", "budget" or "guard"
+    print(exc.result.failures)          # one line per failed rung
+    best = exc.result.best_failure      # highest-graded failed answer, or None
+```
+
 Then look at what happened and pull out training data:
 
 ```bash
@@ -108,12 +123,20 @@ each dropped rung is listed in `Ladder.skipped` with the reason:
 `failures` as readable strings, and `best_failure` (the highest-graded
 failed answer).
 
-When everything fails, a ladder of two or more rungs raises `LadderFailed`;
-its `.result` has all the attempts, `stopped_by` (`"exhausted"`,
-`"budget"` or `"guard"`) and the best failure. A ladder of exactly one rung
-behaves like a plain call: you get the rung's own exception unchanged, or
-`ContractError(reason)` for a broken contract. That makes it safe to drop a
-ladder in front of existing code that already handles those errors.
+Failure never comes back as a return value. When everything fails, a
+ladder built from two or more rungs raises `LadderFailed`; its `.result`
+has all the attempts, `ok=False`, `stopped_by` (`"exhausted"`, `"budget"`
+or `"guard"`) and the best failure. That holds even when filtering (no
+`allow_strong`, two rungs on one model) left only one rung to run, so the
+exception you catch does not change with your settings.
+
+A ladder built from exactly one rung behaves like a plain call: you get the
+rung's own exception unchanged, or `ContractError(reason)` for a broken
+contract. That makes it safe to drop a ladder in front of existing code
+that already handles those errors.
+
+A budget check that itself raises is not caught: the exception comes
+straight out of `run()` and nothing more is tried.
 
 ### Contracts
 
@@ -152,15 +175,31 @@ it is treated like a secret-adjacent log.
   could slice a token in half so it no longer matches its pattern, and the
   surviving half would be written in the clear.
 - The scrubber masks private key blocks (also when cut off), well-known
-  token shapes, auth and cookie headers, Bearer tokens, URL passwords,
-  values of secret-sounding keys, long random-looking strings, email
-  addresses and home-directory user names. It is pattern matching and errs
-  toward masking too much. Add your own patterns with `extra_patterns`.
+  token shapes, auth and cookie headers (also as JSON or dict keys), Bearer
+  tokens, URL passwords, values of secret-sounding keys (a quoted value is
+  masked whole, spaces and all), values of secret-sounding command line
+  flags (`--password x`, `--with-token x`), long random-looking strings,
+  email addresses and home-directory user names. It is pattern matching and
+  errs toward masking too much (`max_tokens=1024` loses its number). Add
+  your own patterns with `extra_patterns`.
+- Long mixed-case strings that read like a file or URL path
+  (`repos/MyOrg/tool-v2/src`) are left alone, so paths in prompts survive.
+  The price: a random secret that contains a `/` slips through about 0.3%
+  of the time at 32 characters and about 0.05% at 40.
 - Each row is one `os.write` on a file opened with `O_APPEND`, so several
-  processes can share one file without interleaved lines. New files are
-  created with mode 0600.
+  processes on one machine can share one file without interleaved lines.
+  That is a promise of local POSIX filesystems; NFS and Windows do not make
+  it.
+- The records file is kept owner-only: created with mode 0600, and if it
+  already existed with group or other permissions, those are dropped on the
+  next write (only for a regular file you own). The export file is treated
+  the same way.
 - A recorder failure (full disk, bad path) never fails the run.
-- Nothing is sent anywhere. Export is a separate, deliberate step.
+- Only the file is scrubbed. In memory, `Result.attempts`, `best_failure`
+  and the message of `LadderFailed` hold the raw text, as your own call
+  would have.
+- Nothing is sent anywhere. Export is a separate, deliberate step, and it
+  scrubs prompt and answer again on the way out (see below).
 
 ### Summary and export
 
@@ -171,10 +210,14 @@ untruncated attempts). `job_summary(rows)` gives, per job, how many runs
 were served by the first rung tried, which is the number that says "this
 job can stay cheap".
 
-`export(rows, out, job=None, min_grade=None, system=None)` writes passing
-attempts as chat fine-tuning JSONL
+`export(rows, out, job=None, min_grade=None, system=None, extra_patterns=())`
+writes passing attempts as chat fine-tuning JSONL
 (`{"messages": [system?, user, assistant]}`), skipping truncated rows and
-exact duplicates. The CLI wraps all three.
+exact duplicates. It runs the scrubber again on every prompt and answer, so
+rows that never went through a `Recorder`, or were recorded before you
+added a pattern, cannot carry raw secrets into the file you upload. The CLI
+wraps all three; `model-ladder export --scrub-pattern REGEX` (repeatable)
+adds patterns on export.
 
 ## How it compares
 
@@ -207,11 +250,17 @@ file.
   question simple; put a provider's own fallback inside a single rung if
   you need more.
 - A timed-out call keeps running in a daemon thread, because Python cannot
-  kill a thread. Prefer client-side timeouts in your SDK when it has them,
-  and use the rung timeout as a backstop.
+  kill a thread. Its late answer is thrown away, but whatever it costs is
+  still spent, and the next rung may run while it is still going (mind SDK
+  clients that are not thread-safe). Prefer client-side timeouts in your
+  SDK when it has them, and use the rung timeout as a backstop. The worker
+  thread gets a copy of your context variables.
 - Synchronous only for now.
-- The scrubber is a safety net, not a guarantee. Do not record prompts you
-  would not be comfortable storing locally.
+- The scrubber is a safety net, not a guarantee. It cannot see a secret
+  written in plain prose ("my password is ...") or an unquoted value with
+  spaces after a secret-sounding key, and it leaves lower-case hex alone
+  (it cannot tell an API key from a commit hash). Do not record prompts
+  you would not be comfortable storing locally.
 - No training, no hosting, no network calls. Export writes a file; what you
   do with it is up to you.
 
