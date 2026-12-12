@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -45,7 +47,7 @@ def _cmd_summary(args: argparse.Namespace) -> int:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     count = export(load(args.records), args.out, job=args.job, min_grade=args.min_grade,
-                   system=args.system)
+                   system=args.system, extra_patterns=args.scrub_pattern)
     print(f"wrote {count} example(s) to {args.out}")
     return 0
 
@@ -121,6 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--job", help="only this job")
     p.add_argument("--min-grade", type=float, help="only attempts graded at least this")
     p.add_argument("--system", help="system message to put on every example")
+    p.add_argument("--scrub-pattern", action="append", default=[], metavar="REGEX",
+                   help="extra pattern to mask on export (repeatable)")
     p.set_defaults(func=_cmd_export)
 
     p = sub.add_parser("demo", help="run a fake two-rung ladder (no network)")
@@ -136,6 +140,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except FileNotFoundError as exc:
         print(f"model-ladder: {exc}", file=sys.stderr)
         return 2
+    except BrokenPipeError:
+        # Output piped into `head` or similar that closed early: not an error.
+        # Point stdout at devnull so the flush at exit does not raise again.
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 if __name__ == "__main__":

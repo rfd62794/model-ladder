@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable
@@ -25,21 +26,40 @@ from pathlib import Path
 from typing import Any
 
 from model_ladder.ladder import TIERS
-from model_ladder.scrub import scrub_and_clip
+from model_ladder.scrub import scrub, scrub_and_clip
 
 DEFAULT_MAX_CHARS = 20_000
 
 
+def _owner_only(fd: int) -> None:
+    """Make the open file owner-only (drop group and other bits).
+
+    The mode given to `os.open` only applies when the file is created, so a
+    records file that already existed with looser permissions (say 0644 from
+    an editor or a `touch`) would keep them while prompts are appended. Only
+    regular files we own are touched: never a device such as /dev/null, and
+    never someone else's file. POSIX only; elsewhere this does nothing."""
+    if not (hasattr(os, "fchmod") and hasattr(os, "geteuid")):
+        return
+    info = os.fstat(fd)
+    if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_mode & 0o077):
+        os.fchmod(fd, stat.S_IMODE(info.st_mode) & 0o700)
+
+
 def append_line(path: str | os.PathLike[str], row: dict[str, Any]) -> None:
     """Append `row` as one JSON line with a single O_APPEND write, so several
-    processes can record into one file without interleaving lines. A new
-    file is created owner-only (0600): it holds prompts and answers."""
+    processes on one machine can record into one file without interleaving
+    lines (on a local POSIX filesystem; NFS and Windows do not promise atomic
+    appends). The file is kept owner-only (0600 when new, group and other
+    bits dropped when it already existed): it holds prompts and answers."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(row, ensure_ascii=False, sort_keys=False) + "\n").encode("utf-8")
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     fd = os.open(target, flags, 0o600)
     try:
+        _owner_only(fd)
         written = os.write(fd, data)
         if written != len(data):
             # Regular files do not short-write in practice; if one ever does,
@@ -85,9 +105,10 @@ class Recorder:
 
 
 def load(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
-    """Every well-formed row in the file; broken lines are skipped."""
+    """Every well-formed row in the file; broken lines (bad JSON, bad UTF-8,
+    not an object) are skipped."""
     rows = []
-    with open(path, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 row = json.loads(line)
@@ -158,13 +179,19 @@ def job_summary(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def export(rows: Iterable[dict[str, Any]], out_path: str | os.PathLike[str], *,
            job: str | None = None, min_grade: float | None = None,
-           system: str | None = None) -> int:
+           system: str | None = None,
+           extra_patterns: Iterable[str | re.Pattern[str]] = ()) -> int:
     """Write passing attempts as chat-style fine-tuning JSONL:
     {"messages": [{"role": "system", ...}?, {"role": "user", ...},
     {"role": "assistant", ...}]}. The system message is only added when
     `system` is given. Filters: `job`, and `min_grade` (rows without a grade
     are left out when it is set). Truncated rows and exact duplicates are
-    skipped. Returns the number of examples written. The file is 0600."""
+    skipped. Returns the number of examples written.
+
+    Prompt and answer are scrubbed again here (plus `extra_patterns`), so
+    rows that did not come through a Recorder, or were written before a
+    pattern was added, cannot carry raw secrets into a file meant to leave
+    the machine. The output file is kept owner-only like the records."""
     seen: set[tuple[str, str]] = set()
     lines = []
     for row in rows:
@@ -173,7 +200,8 @@ def export(rows: Iterable[dict[str, Any]], out_path: str | os.PathLike[str], *,
         grade = row.get("grade")
         if min_grade is not None and (not isinstance(grade, int | float) or grade < min_grade):
             continue
-        pair = (str(row.get("prompt") or ""), str(row["answer"]))
+        pair = (scrub(str(row.get("prompt") or ""), extra_patterns),
+                scrub(str(row["answer"]), extra_patterns))
         if not pair[0] or pair in seen:
             continue
         seen.add(pair)
@@ -184,6 +212,11 @@ def export(rows: Iterable[dict[str, Any]], out_path: str | os.PathLike[str], *,
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        _owner_only(fd)
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write("".join(line + "\n" for line in lines))
     return len(lines)

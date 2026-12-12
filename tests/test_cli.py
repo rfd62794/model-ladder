@@ -36,3 +36,29 @@ def test_summary_of_an_empty_file(tmp_path, capsys):
     path.write_text("")
     assert main(["summary", str(path)]) == 0
     assert "no records" in capsys.readouterr().out
+
+
+def test_export_takes_extra_scrub_patterns(tmp_path, capsys):
+    records = tmp_path / "r.jsonl"
+    records.write_text(json.dumps({"ok": True, "prompt": "ticket INT-9 please",
+                                   "answer": "ok", "job": "j"}) + "\n")
+    out = tmp_path / "o.jsonl"
+    assert main(["export", str(records), "--out", str(out),
+                 "--scrub-pattern", r"INT-\d+"]) == 0
+    assert "INT-9" not in out.read_text() and "[redacted]" in out.read_text()
+
+
+def test_a_closed_pipe_is_not_a_crash(tmp_path):
+    import subprocess
+    import sys
+    records = tmp_path / "r.jsonl"
+    rows = [{"job": f"job-{i:05d}", "run": str(i), "rung": "small", "tier": "free",
+             "model": "m", "ok": True, "step": 0} for i in range(3000)]
+    records.write_text("".join(json.dumps(r) + "\n" for r in rows))   # > a pipe buffer
+    code = "import sys; from model_ladder.cli import main; sys.exit(main(sys.argv[1:]))"
+    proc = subprocess.Popen([sys.executable, "-c", code, "summary", str(records)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc.stdout.read(10)
+    proc.stdout.close()
+    err = proc.stderr.read().decode()
+    assert proc.wait(timeout=30) == 0 and "Traceback" not in err
