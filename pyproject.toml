@@ -24,6 +24,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.scripts]
+model-ladder = "model_ladder.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
 
