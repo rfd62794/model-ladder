@@ -73,10 +73,19 @@ def test_strong_tier_needs_explicit_permission():
 def test_a_plain_list_never_reaches_strong_by_default():
     calls = []
     rungs = [rung("a", "cheap", "", calls=calls), rung("b", "strong", calls=calls)]
-    with pytest.raises(ContractError):      # only one rung left, so plain-call parity
+    with pytest.raises(LadderFailed) as info:
         run("t", rungs, CONTRACT)
-    assert calls == ["a"]
+    assert calls == ["a"] and any("strong tier" in s for s in info.value.result.skipped)
     assert run("t", rungs, CONTRACT, allow_strong=True).rung.name == "b"
+
+
+def test_the_exception_type_does_not_depend_on_allow_strong():
+    # Two rungs given: a failure is LadderFailed whether or not strong was dropped,
+    # so one `except LadderFailed` covers both settings.
+    rungs = [rung("a", "cheap", ConnectionError("down")), rung("b", "strong", "")]
+    for allow in (False, True):
+        with pytest.raises(LadderFailed):
+            run("t", rungs, CONTRACT, allow_strong=allow)
 
 
 # --- climbing ------------------------------------------------------------------------
@@ -213,11 +222,51 @@ def test_a_single_rung_success_returns_the_answer():
     assert result.answer == "HELLO" and result.rung.name == "a"
 
 
-def test_a_collapsed_ladder_gets_single_rung_parity():
+def test_a_ladder_collapsed_to_one_rung_still_raises_ladder_failed():
     ladder = Ladder([rung("a", "free", ValueError("bad input"), model="same"),
                      rung("b", "cheap", model="same")])
-    with pytest.raises(ValueError, match=r"^bad input$"):
+    assert len(ladder) == 1 and ladder.given == 2
+    with pytest.raises(LadderFailed, match="bad input"):
         run("t", ladder, CONTRACT)
+
+
+def test_a_one_rung_ladder_object_keeps_plain_call_parity():
+    with pytest.raises(ValueError, match=r"^bad input$"):
+        run("t", Ladder([rung("a", "free", ValueError("bad input"))]), CONTRACT)
+
+
+def test_a_budget_check_that_raises_stops_the_climb_and_propagates():
+    calls = []
+
+    def budget(next_rung, attempts):
+        raise RuntimeError("billing api down")
+    with pytest.raises(RuntimeError, match="billing api down"):
+        run("t", [rung("a", "free", "", calls=calls), rung("b", "cheap", calls=calls)],
+            CONTRACT, budget)
+    assert calls == ["a"]
+
+
+def test_a_timed_rung_sees_the_callers_context_variables():
+    import contextvars
+    request_id = contextvars.ContextVar("request_id", default="unset")
+    request_id.set("req-7")
+    result = run("t", [Rung("a", "free", "m-a", lambda p: request_id.get(), timeout=5)])
+    assert result.answer == "req-7"
+
+
+def test_a_late_answer_from_a_timed_out_rung_is_ignored():
+    release, finished = threading.Event(), threading.Event()
+
+    def slow(prompt):
+        release.wait(5)
+        finished.set()
+        return GOOD
+    result = run("t", [Rung("a", "free", "m-a", slow, timeout=0.05),
+                       rung("b", "cheap", json.dumps({"label": "spam"}))], CONTRACT)
+    release.set()
+    assert finished.wait(5)
+    assert result.rung.name == "b" and json.loads(result.answer)["label"] == "spam"
+    assert len(result.attempts) == 2 and result.attempts[0].answer is None
 
 
 def test_keyboard_interrupt_is_not_swallowed():

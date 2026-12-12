@@ -10,6 +10,7 @@ calling your rungs and, if you pass one, a recorder.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import threading
 import time
 import uuid
@@ -89,10 +90,12 @@ class Ladder:
     - Strong-tier rungs are dropped unless `allow_strong=True`, so a default
       ladder can never quietly spend on the most expensive model.
 
-    Dropped rungs are listed in `.skipped` with the reason."""
+    Dropped rungs are listed in `.skipped` with the reason. `.given` is how
+    many rungs you passed in, before any were dropped."""
 
     def __init__(self, rungs: Iterable[Rung], *, allow_strong: bool = False):
         rungs = list(rungs)
+        self.given = len(rungs)
         if not rungs:
             raise LadderError("a ladder needs at least one rung")
         order = [TIERS.index(r.tier) for r in rungs]
@@ -148,7 +151,12 @@ class Attempt:
 
 @dataclass
 class Result:
-    """What a run produced. On success `answer` and `rung` are set."""
+    """What a run produced.
+
+    `run()` only *returns* a Result when an answer passed, so a returned
+    Result always has `ok=True` with `answer` and `rung` set. A failed run
+    raises LadderFailed instead; its `.result` is a Result with `ok=False`,
+    `stopped_by` set and every attempt kept."""
 
     ok: bool
     answer: str | None
@@ -174,14 +182,17 @@ class Result:
 
 def _call(rung: Rung, prompt: str) -> Any:
     """Call the rung, honouring its timeout. A timed-out call keeps running
-    in a daemon thread (Python cannot kill a thread); its answer is ignored."""
+    in a daemon thread (Python cannot kill a thread); its answer is ignored.
+    The worker runs in a copy of the caller's context, so context variables
+    (tracing spans, request ids) still reach the rung."""
     if rung.timeout is None:
         return rung.call(prompt)
     box: dict[str, Any] = {}
+    context = contextvars.copy_context()
 
     def target() -> None:
         try:
-            box["value"] = rung.call(prompt)
+            box["value"] = context.run(rung.call, prompt)
         except BaseException as exc:  # handed back to the caller's thread below
             box["error"] = exc
 
@@ -226,16 +237,23 @@ def run(
     - `budget(next_rung, attempts_so_far)` is asked before every step up
       (never before the first rung); a refusal stops the climb.
     - A rung raising GuardRefusal stops the climb at once.
+    - A budget check that itself raises is not caught: its exception comes
+      straight out of `run()` and no further rung is tried.
     - `recorder`: anything with a `.record(row: dict)` method, such as
       records.Recorder. A recorder failure never fails the run.
 
-    With one rung, a failure raises exactly what a plain call would: the
-    rung's own exception, or ContractError(reason). With two or more, a
-    failure raises LadderFailed, whose `.result` holds every attempt."""
+    Success returns a Result. Failure never returns; it raises:
+
+    - built from two or more rungs: LadderFailed, whose `.result` holds every
+      attempt. This holds even when filtering (allow_strong, same model) left
+      only one rung, so your `except` clause does not depend on settings.
+    - built from exactly one rung: exactly what a plain call would raise,
+      the rung's own exception or ContractError(reason)."""
     ladder = rungs if isinstance(rungs, Ladder) else Ladder(rungs, allow_strong=allow_strong)
     contract = contract or non_empty
     run_id = uuid.uuid4().hex
-    single = len(ladder) == 1
+    # Decided by what the caller passed in, not by what survived filtering.
+    single = ladder.given == 1
     attempts: list[Attempt] = []
     stopped_by = "exhausted"
     note = ""
