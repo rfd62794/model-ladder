@@ -19,8 +19,9 @@ project uses [Semantic Versioning](https://semver.org/).
 - Contracts: `json_contract` (required keys, types, allowed values,
   optional grade), duck-typed `pydantic_contract`, and `non_empty`.
 - `Recorder`: one scrubbed JSONL row per attempt, scrub before truncate,
-  single `O_APPEND` write per row, files kept owner-only (0600 when new,
-  looser bits dropped when they already existed), can be turned off.
+  single `O_APPEND` write per row (under a file lock on Windows), files kept
+  owner-only on POSIX (0600 when new, looser bits dropped when they already
+  existed), can be turned off.
 - Scrubber: whole quoted values, headers as JSON or dict keys, secret
   command line flags, file and URL paths left alone.
 - `summary()`, `job_summary()` and `export()` to chat fine-tuning JSONL;

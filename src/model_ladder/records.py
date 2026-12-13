@@ -18,9 +18,12 @@ import json
 import os
 import re
 import stat
+import sys
+import time
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,40 @@ from model_ladder.ladder import TIERS
 from model_ladder.scrub import scrub, scrub_and_clip
 
 DEFAULT_MAX_CHARS = 20_000
+
+if sys.platform == "win32":
+    import msvcrt
+
+# Windows byte-range locks are mandatory, so writers lock one byte far past any
+# real end of file: readers of the records are never blocked.
+_LOCK_OFFSET = 1 << 40
+_LOCK_TIMEOUT = 30.0
+
+
+@contextmanager
+def _append_lock(fd: int) -> Iterator[None]:
+    """Serialize appends between processes on Windows, where O_APPEND seeks and
+    writes in two steps and concurrent writers overwrite each other. Does
+    nothing on POSIX, or for anything that is not a regular file."""
+    if sys.platform != "win32" or not stat.S_ISREG(os.fstat(fd).st_mode):
+        yield
+        return
+    deadline = time.monotonic() + _LOCK_TIMEOUT
+    while True:
+        os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+        try:
+            # LK_LOCK would retry only once a second; poll instead.
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.001)
+    try:
+        yield
+    finally:
+        os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 def _owner_only(fd: int) -> None:
@@ -50,9 +87,10 @@ def _owner_only(fd: int) -> None:
 def append_line(path: str | os.PathLike[str], row: dict[str, Any]) -> None:
     """Append `row` as one JSON line with a single O_APPEND write, so several
     processes on one machine can record into one file without interleaving
-    lines (on a local POSIX filesystem; NFS and Windows do not promise atomic
-    appends). The file is kept owner-only (0600 when new, group and other
-    bits dropped when it already existed): it holds prompts and answers."""
+    lines (a local filesystem; NFS does not promise atomic appends). Windows
+    does not either, so writers there take a file lock first. On POSIX the file
+    is kept owner-only (0600 when new, group and other bits dropped when it
+    already existed): it holds prompts and answers."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(row, ensure_ascii=False, sort_keys=False) + "\n").encode("utf-8")
@@ -60,7 +98,8 @@ def append_line(path: str | os.PathLike[str], row: dict[str, Any]) -> None:
     fd = os.open(target, flags, 0o600)
     try:
         _owner_only(fd)
-        written = os.write(fd, data)
+        with _append_lock(fd):
+            written = os.write(fd, data)
         if written != len(data):
             # Regular files do not short-write in practice; if one ever does,
             # fail loudly rather than finish the line in a second write that

@@ -27,9 +27,9 @@ does just that job.
 From git for now (not on PyPI yet):
 
 ```bash
-pip install "git+<repo-url>"
+pip install "git+https://github.com/rfd62794/model-ladder"
 # or, working on it locally
-git clone <repo-url> && cd model-ladder && uv sync
+git clone https://github.com/rfd62794/model-ladder && cd model-ladder && uv sync
 ```
 
 Python 3.11 or newer.
@@ -188,12 +188,13 @@ it is treated like a secret-adjacent log.
   of the time at 32 characters and about 0.05% at 40.
 - Each row is one `os.write` on a file opened with `O_APPEND`, so several
   processes on one machine can share one file without interleaved lines.
-  That is a promise of local POSIX filesystems; NFS and Windows do not make
-  it.
+  On Windows, where appends are not atomic, writers take a file lock first.
+  NFS makes no such promise.
 - The records file is kept owner-only: created with mode 0600, and if it
   already existed with group or other permissions, those are dropped on the
   next write (only for a regular file you own). The export file is treated
-  the same way.
+  the same way. This is POSIX only: on Windows the files get whatever
+  permissions their folder gives them.
 - A recorder failure (full disk, bad path) never fails the run.
 - Only the file is scrubbed. In memory, `Result.attempts`, `best_failure`
   and the message of `LadderFailed` hold the raw text, as your own call

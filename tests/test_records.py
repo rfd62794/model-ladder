@@ -67,7 +67,9 @@ def test_the_file_is_created_owner_only(tmp_path):
         append_line(path, {"a": 1})
     finally:
         os.umask(old)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert load(path) == [{"a": 1}]
+    if sys.platform != "win32":   # Windows has no owner-only mode bits
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(not hasattr(os, "fchmod"), reason="POSIX permissions")
@@ -159,7 +161,8 @@ def test_export_writes_chat_examples_with_filters(tmp_path):
     count = export(rows, out, job="classify", system="You label text.")
     examples = [json.loads(line) for line in out.read_text().splitlines()]
     assert count == len(examples) == 3
-    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    if sys.platform != "win32":   # Windows has no owner-only mode bits
+        assert stat.S_IMODE(out.stat().st_mode) == 0o600
     roles = [m["role"] for m in examples[0]["messages"]]
     assert roles == ["system", "user", "assistant"]
     assert all(e["messages"][2]["content"] == GOOD for e in examples)
